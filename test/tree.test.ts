@@ -10,7 +10,9 @@ import { Memory, readMemory } from '../src/memory.ts';
 import type { Compressor } from '../src/core/memory.ts';
 import { createProfile, loadConfig, memoryDirectory, profilePath, saveConfig } from '../src/profiles.ts';
 import { rewind } from '../src/rewind.ts';
-import { DUPLICATE_REPORT, logMessage, reportReceipt, REPORT_TYPE, RUN_BOUNDARY, textContent } from '../src/transcript.ts';
+import { record } from '../src/core/cache.ts';
+import { reportReceipt } from '../src/pending-reports.ts';
+import { DUPLICATE_REPORT, logMessage, REPORT_TYPE, RUN_BOUNDARY, textContent } from '../src/transcript.ts';
 import { BRANCH_SUMMARY, branchLines, planTree } from '../src/tree.ts';
 import { COMPACT } from '../src/core/prompts.ts';
 import { emptyUsage } from '../src/usage.ts';
@@ -37,7 +39,7 @@ function log(memory: Memory, branch: readonly SessionEntry[], made = 5000) {
     if (entry.type === 'message') logMessage(memory, entry.message);
     else if (entry.type === 'custom_message' && entry.display && entry.content !== DUPLICATE_REPORT) {
       const report = entry.customType === REPORT_TYPE, text = textContent(entry.content);
-      logMessage(memory, { role: 'user', content: report ? text : `[${entry.customType}] ${text}`, timestamp: Date.parse(entry.timestamp) - made }, report ? reportReceipt(text) : undefined);
+      logMessage(memory, { role: 'user', content: report ? text : `[${entry.customType}] ${text}`, timestamp: Date.parse(entry.timestamp) - made }, report ? reportReceipt({ text, id: record(entry.details) && typeof entry.details.id === 'string' ? entry.details.id : undefined }) : undefined);
     }
   }
 }

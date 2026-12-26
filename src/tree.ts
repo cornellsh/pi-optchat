@@ -4,7 +4,8 @@ import type { Kind, Memory } from './core/memory.ts';
 import { said } from './core/messages.ts';
 import { record } from './core/cache.ts';
 import { imageRef } from './images.ts';
-import { asUser, DUPLICATE_REPORT, reportReceipt, REPORT_TYPE, RUN_BOUNDARY } from './transcript.ts';
+import { reportReceipt } from './pending-reports.ts';
+import { asUser, DUPLICATE_REPORT, REPORT_TYPE, RUN_BOUNDARY } from './transcript.ts';
 
 /** One memory entry that the session entry at `at` in its branch stands for. `loose`: `date` is when the session took a custom
  * message, which is at or after the date memory logged it with. `content` is the message's, for its images. */
@@ -28,10 +29,11 @@ export function branchLines(branch: readonly SessionEntry[]): Line[] {
     const first = input; if (stored.role !== 'system') input = false;
     const report = stored.role === 'custom' && stored.customType === REPORT_TYPE;
     if (report && stored.content === DUPLICATE_REPORT) return;
+    const id = report && entry.type === 'custom_message' && record(entry.details) && typeof entry.details.id === 'string' ? entry.details.id : undefined;
     const message = asUser(stored, first), date = iso(message.timestamp);
     const images = message.role === 'user' || message.role === 'toolResult' && message.toolName !== 'zoom';
     said(message, { kind: report ? 'work' : 'user', imageRef }).forEach(([kind, text], n) => lines.push({ at, kind, text, date,
-      ...report ? { receipt: reportReceipt(text) } : {}, ...entry.type === 'custom_message' ? { loose: true as const } : {}, ...images && n === 0 ? { content: message.content } : {} }));
+      ...report ? { receipt: reportReceipt({ text, id }) } : {}, ...entry.type === 'custom_message' ? { loose: true as const } : {}, ...images && n === 0 ? { content: message.content } : {} }));
   });
   return lines;
 }

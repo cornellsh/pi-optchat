@@ -9,6 +9,7 @@ const root = mkdtempSync(join(process.platform === 'darwin' && !nested ? '/tmp' 
 for (const name of ['TMPDIR', 'TEMP', 'TMP']) process.env[name] = root;
 // os.homedir() reads HOME on POSIX and USERPROFILE on Windows, so both are sandboxed: no test may touch the user's real ~/.optchat or ~/.pi.
 for (const name of ['HOME', 'USERPROFILE', 'OPTCHAT_HOME', 'PI_CODING_AGENT_DIR']) process.env[name] = mkdtempSync(join(root, `optchat-${name.toLowerCase()}-`));
+delete process.env.OPTCHAT_COMPUTER_USE_DEFAULT; // Test standalone defaults even when launched by the desktop app.
 delete process.env.OPTCHAT_PROFILE; // a developer's own default would skip the pickers tests expect
 // A developer's provider keys would add real models to every registry the tests build.
 for (const name of Object.keys(process.env)) if (/_API_KEY$|_AUTH_TOKEN$/.test(name)) delete process.env[name];
