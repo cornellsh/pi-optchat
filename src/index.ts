@@ -9,12 +9,12 @@ import { Type } from 'typebox';
 import { Memory } from './memory.ts';
 import { atomicWrite, storeFor } from './store.ts';
 import { createCompressor } from './compactor.ts';
-import { applyConfig, createProfile, describeOwner, holdProfile, isWindows, lastProfile, listProfiles, loadConfig, memoryDirectory, profilePath, readInstructions, type ModelChoice, rememberProfile, saveInstructions, ProfileBusyError, type ConfigPatch, type ProfileConfig } from './profiles.ts';
+import { ACTIVE_MEMORY, applyConfig, createProfile, describeOwner, holdProfile, isTopic, isWindows, lastProfile, listProfiles, loadConfig, memoryDirectory, profilePath, readInstructions, type ModelChoice, rememberProfile, saveInstructions, ProfileBusyError, type ConfigPatch, type ProfileConfig } from './profiles.ts';
 import { allowSearch, CONTINUITY, IMPORT_GUIDANCE, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC } from './core/prompts.ts';
 import { MASTER, modelsHint } from './prompts.ts';
 import { cachePayload, record } from './core/cache.ts';
 import { saveImages } from './images.ts';
-import { asUser, atWork, buildContext, logMessage, previousExchange, refreshFraction, reportReceipt, REPORT_RECEIPT, REPORT_TYPE, RUN_BOUNDARY, textContent, typedText } from './transcript.ts';
+import { asUser, atWork, buildContext, DUPLICATE_REPORT, logMessage, previousExchange, refreshFraction, reportReceipt, REPORT_RECEIPT, REPORT_TYPE, RUN_BOUNDARY, textContent, typedText } from './transcript.ts';
 import { boundedMessage, refreshedRun, refreshBudget, refreshPoint } from './core/messages.ts';
 import { registerReportRenderer, type ReportDetails } from './report-message.ts';
 import { memoryTools } from './tools.ts';
@@ -28,6 +28,8 @@ import { checkpoint } from './checkpoint.ts';
 import { pendingImport, prepareImport, runImport, discardImport, type ImportJob, type ImportProgress } from './import/job.ts';
 import { parseSelection, stageSelection } from './import/plan.ts';
 import { chooseImport, showProgress } from './import/ui.ts';
+import { rewind, rewindChoices, type Rewind } from './rewind.ts';
+import { planTree } from './tree.ts';
 import { noteLimits, noteRefusal } from './limits.ts';
 import { UsageLedger } from './usage.ts';
 import { agentLabel, oneLine, showInspector, type InspectorPage } from './inspector.ts';
@@ -87,6 +89,12 @@ export default function optchat(pi: ExtensionAPI) {
   /** The run was started by a custom message (`sendMessage` with `triggerTurn` while idle): its first message is that input, shown or hidden. */
   let wake = false;
   let fault: string | undefined;
+  /** Memory following a tree navigation; a prompt waits for it, so no run starts on a memory that is closed or about to change. */
+  let following: Promise<void> | undefined;
+  /** A tree navigation memory failed to follow: runs stop with `why` until a retry from the leaf it left succeeds. */
+  let desync: { from: string | null; why: string } | undefined;
+  /** The cut the user agreed to before a navigation that takes messages off other branches with it. */
+  let agreed: number | undefined;
   /** Reports not yet in memory. `count`: how many subagent reports the text joins. `batch`: held while the rest of that spawn runs, not sent yet.
    * `steered`: last sent into a running turn, where Esc or a dequeue can clear it from Pi's queue unseen. `quiet`: see ReportOptions. */
   let reports: { text: string; count?: number; quiet?: boolean; batch?: string; steered?: boolean }[] = [];
@@ -150,10 +158,17 @@ export default function optchat(pi: ExtensionAPI) {
   let restoring = false, restored: ModelChoice | undefined;
   const sameChoice = (a: ModelChoice | undefined, b: ModelChoice) => a?.provider === b.provider && a.model === b.model && a.thinking === b.thinking;
   const mainChoice = ({ model }: ExtensionContext): ModelChoice | undefined => model && { provider: model.provider, model: model.id, thinking: pi.getThinkingLevel() };
+  // A model another extension switched to by itself (a quota or refusal stand-in) is not the user's pick. That extension announces it on
+  // `model:stand-in` as { by, model: 'provider/id' } before switching, and { by, model: null } once it is off. Pi reports both kinds of switch alike.
+  const standIns = new Map<string, string>();
+  pi.events.on('model:stand-in', data => {
+    if (!record(data) || typeof data.by !== 'string') return;
+    if (typeof data.model === 'string') standIns.set(data.by, data.model); else standIns.delete(data.by);
+  });
   const rememberMain = (ctx: ExtensionContext) => {
     // Read Pi's state, not the event: a model switch reports its thinking level before the model, and a late handler sees where both ended up.
     const a = active, main = mainChoice(ctx);
-    if (restoring || !a || !main || sameChoice(restored, main)) return;
+    if (restoring || !a || !main || sameChoice(restored, main) || [...standIns.values()].includes(`${main.provider}/${main.model}`)) return;
     restored = undefined;
     if (sameChoice(a.config.main, main)) return;
     try { applyConfig(a.dir, a.config, { main }); }
@@ -231,7 +246,8 @@ export default function optchat(pi: ExtensionAPI) {
     reports = [...reports.filter(r => r.batch !== batch), ...texts.length ? [{ text: texts.join('\n\n'), count: texts.length, batch }] : []];
     saveReports();
   };
-  const stop = async () => {
+  /** `keepLock`: the caller opens the profile again at once with `old.unlock`, so no other Pi can take it in between. */
+  const stop = async (keepLock = false) => {
     remote?.close(); remote = undefined; joined?.close(); joined = undefined;
     const window = rpcWindow; rpcWindow = undefined; await window?.close();
     inspectorController?.abort(); unmountNavigation?.(); unmountNavigation = undefined;
@@ -247,7 +263,7 @@ export default function optchat(pi: ExtensionAPI) {
       // No checkpoint here: a host may kill Pi a second after asking it to stop (#220). The next turn's checkpoint commits what this wrote.
       await old.memory.close(); await checkpoints;
     } finally {
-      await old.memory.close(); await old.unlock(); active = undefined;
+      await old.memory.close(); if (!keepLock) await old.unlock(); active = undefined;
       run = []; previous = []; logged = 0; keep = 0; view = undefined; runStarted = false; receipts.clear(); idle = () => true;
       untitle?.(); untitle = undefined; title.clear(); working = false;
       unstatus?.(); unstatus = undefined;
@@ -257,7 +273,7 @@ export default function optchat(pi: ExtensionAPI) {
   const chooseProfile = async (ctx: ExtensionContext): Promise<string | undefined> => {
     // Outside the TUI (print, json, RPC hosts) never pick or create a profile: a dialog would hang the host, and a guess could write into the wrong memory.
     if (ctx.mode !== 'tui') return undefined;
-    const names = listProfiles(), last = lastProfile();
+    const names = listProfiles().filter(name => !isTopic(name)), last = lastProfile();
     if (last) names.sort((a, b) => Number(b === last) - Number(a === last));
     const selected = await ctx.ui.select('OptChat profile', [...names, '+ Create profile']);
     if (selected !== '+ Create profile') return selected;
@@ -283,14 +299,16 @@ export default function optchat(pi: ExtensionAPI) {
     }
     return names.length === 1 ? names[0] : undefined;
   };
-  const openProfile = async (name: string, ctx: ExtensionContext) => {
+  /** `again`: this Pi closed the profile to change its memory and still holds `unlock`. Pi kept the reports it was sent, so
+   * none is read or sent again, and the start banner stays away. */
+  const openProfile = async (name: string, ctx: ExtensionContext, again?: { unlock?: () => Promise<void> }) => {
     const dir = profilePath(name);
     if (!existsSync(dir)) throw new Error(`Profile ${name} does not exist. Use /optchat profile to create it.`);
     // Pi's RPC mode binds extensions twice after new_session/switch_session/fork/clone (setRebindSession, then rebindSession()),
     // so session_start can arrive again for the session this profile already serves. Taking the lock again would meet our own socket.
     // Only the same session is kept: another session without a session_shutdown still fails loudly below.
     if (active?.name === name && active.session === ctx.sessionManager.getSessionId()) { await restoreMain(ctx, active); showTitle(ctx); status(ctx); return; }
-    const unlock = await holdProfile(storeFor(dir), dir, name, describeOwner({ profile: name, pid: process.pid, host: hostname(), cwd: ctx.cwd }), warning => ctx.ui.notify(warning, 'warning'));
+    const unlock = again?.unlock ?? await holdProfile(storeFor(dir), dir, name, describeOwner({ profile: name, pid: process.pid, host: hostname(), cwd: ctx.cwd }), warning => ctx.ui.notify(warning, 'warning'));
     let openingMemory: Memory | undefined;
     try {
       const config = loadConfig(dir);
@@ -310,11 +328,13 @@ export default function optchat(pi: ExtensionAPI) {
       const children = new Children(memory, ctx.modelRegistry, () => config.subagent, () => `${readInstructions(dir)}\n\n${IMPORT_GUIDANCE}`,
         deliverReport, text => ctx.ui.notify(text, 'error'), dir, { parentSession: sessionId, usage, limits: dir, builtins: () => loadedBuiltins(pi), settings: () => config, hold: holdReports,
           summarizeHandoff: createHandoffSummarizer(ctx.modelRegistry, () => config.compactor, message => usage.compression(message, 'compactor', sessionId), undefined, dir) });
-      const loggedReports = new Set(memory.root.map(e => e.receipt));
-      // Reports a crash held back with their unfinished siblings are delivered now, as they are.
-      reports = saved.map(s => typeof s === 'string' ? { text: s } : { text: s.text, count: s.count, quiet: s.quiet })
-        .filter(r => !loggedReports.has(reportReceipt(r.text)));
-      atomicWrite(pending, JSON.stringify(reports));
+      if (!again) {
+        const loggedReports = new Set(memory.root.map(e => e.receipt));
+        // Reports a crash held back with their unfinished siblings are delivered now, as they are.
+        reports = saved.map(s => typeof s === 'string' ? { text: s } : { text: s.text, count: s.count, quiet: s.quiet })
+          .filter(r => !loggedReports.has(reportReceipt(r.text)));
+        atomicWrite(pending, JSON.stringify(reports));
+      }
       rememberProfile(name);
       active = { name, session: sessionId, dir, config, memory, inbox, children, usage, unlock }; fault = undefined; idle = () => ctx.isIdle();
       await restoreMain(ctx, active);
@@ -327,8 +347,8 @@ export default function optchat(pi: ExtensionAPI) {
       unstatus = memory.onChange(() => status(ctx));
       status(ctx);
       // An RPC host (the OptChat app) shows the profile itself; the banner would sit over its first prompt every start.
-      if (ctx.mode !== 'rpc') ctx.ui.notify(`${brand} · ${name} · ${memory.root.length} messages\nCompactor: ${config.compactor.provider}/${config.compactor.model} (${config.compactor.thinking})`, 'info');
-      const queuedReports = [...reports];
+      if (ctx.mode !== 'rpc' && !again) ctx.ui.notify(`${brand} · ${name} · ${memory.root.length} messages\nCompactor: ${config.compactor.provider}/${config.compactor.model} (${config.compactor.thinking})`, 'info');
+      const queuedReports = again ? [] : [...reports];
       if (!pendingImport(dir)) {
         // Queued before handoff recovery can start a turn, so a saved window start goes in ahead of that window's handoff.
         for (const r of queuedReports) if (r.quiet) sendReport(r);
@@ -399,6 +419,7 @@ export default function optchat(pi: ExtensionAPI) {
           if (!(error instanceof ProfileBusyError) || ctx.mode !== 'tui') throw error;
           // A resumed conversation already belongs to this profile, so another profile needs a new session (/optchat profile).
           // Older owners have no listing protocol. Keep their existing Connect/Back menu rather than failing startup.
+          if (pi.getFlag('optchat-connect') === 'join') { remote = await openConnectedWindow(pi, ctx, name, text => title.show(t => ctx.ui.setTitle(t), text)); fault = undefined; break; }
           const listed = settled ? undefined : await listAttachableAgents(profilePath(name)).catch(() => undefined);
           const agents = listed ?? [];
           const hint = listed?.length === 0 ? '\nNo background agents are running. Ask the main agent to start one.' : '';
@@ -436,7 +457,7 @@ export default function optchat(pi: ExtensionAPI) {
     for (const ms of [0, 250, 1000]) setTimeout(() => title.reapply(), ms).unref();
   });
   pi.on('session_info_changed', () => title.reapply()); // Pi retitles the tab on session renames, just before this.
-  pi.on('session_shutdown', stop);
+  pi.on('session_shutdown', async () => { await following; await stop(); });
   // Pi shows nothing when a switch is cancelled, so say why and what lets it through.
   const blockSwitch = (command: string, ctx: ExtensionContext) => {
     const children = active?.children, runs = children?.active ? children.ids.flatMap(id => children.live(id)?.info ?? []) : [];
@@ -459,7 +480,89 @@ export default function optchat(pi: ExtensionAPI) {
   };
   pi.on('session_before_switch', (event, ctx) => blockSwitch(event.reason === 'new' ? '/new' : '/resume', ctx));
   pi.on('session_before_fork', (event, ctx) => blockSwitch(event.position === 'at' ? '/clone' : '/fork', ctx));
+  const branchTo = (ctx: ExtensionContext, leaf: string | null) => leaf ? ctx.sessionManager.getBranch(leaf) : [];
+  /** Esc Esc and /tree move Pi's session branch, which memory does not read: without this the next request still carries what the
+   * branch dropped. Here, before Pi moves, a navigation memory cannot follow is refused, and one that takes more than the left
+   * branch with it is asked about. */
+  pi.on('session_before_tree', async (event, ctx) => {
+    await following;
+    const a = active;
+    if (!a) return undefined; // A connected window's conversation is in its own Pi session, which Pi navigates by itself.
+    agreed = undefined;
+    const blocked = blockSwitch('Tree navigation', ctx);
+    if (blocked) return blocked;
+    try {
+      if (pendingImport(a.dir)) throw new Error('This profile has an import in progress. Use /optchat import to resume or discard it first.');
+      if (fault) throw new Error(fault);
+      flush();
+      const { targetId, oldLeafId } = event.preparation, target = ctx.sessionManager.getEntry(targetId);
+      // As Pi's resolveTreeNavigationTarget: a user or custom message goes back into the editor, so the leaf is its parent.
+      const leaf = target && (target.type === 'message' && target.message.role === 'user' || target.type === 'custom_message') ? target.parentId : targetId;
+      const plan = planTree(a.memory, branchTo(ctx, desync ? desync.from : oldLeafId), branchTo(ctx, leaf));
+      if (!plan.stray) return undefined;
+      const question = `${plan.stray} of the ${plan.removed} messages that leave ${a.name}'s memory are not on the branch you are leaving`;
+      if (!ctx.hasUI) throw new Error(`${question}: they come from another session or an earlier branch, and memory can only lose its tail. Use /optchat rewind ${plan.cut} to cut there.`);
+      if (!await ctx.ui.confirm(`${question}. Navigate anyway?`, `They come from another session or an earlier branch. Memory can only lose its tail, so everything from message ${plan.cut} on leaves the chat. The memory as it is now stays on disk.`)) return { cancel: true };
+      agreed = plan.cut;
+      return undefined;
+    } catch (error) {
+      ctx.ui.notify(`Tree navigation is blocked: ${errorText(error)}`, 'error');
+      return { cancel: true };
+    }
+  });
+  /** Makes memory hold the chat as the branch Pi is on tells it, coming from the branch that ended at `from`: what that branch
+   * had past their shared entries leaves (a new generation, as /optchat rewind; the old one stays on disk), and what this branch
+   * has past them is logged again, which is how going back to the left branch in /tree undoes it. */
+  const follow = async (from: string | null, ctx: ExtensionContext) => {
+    const a = active, consent = agreed; agreed = undefined;
+    if (!a) return;
+    try {
+      if (importing || pendingImport(a.dir)) throw new Error('an import is open');
+      flush();
+      const plan = planTree(a.memory, branchTo(ctx, from), ctx.sessionManager.getBranch());
+      if (plan.stray && consent !== plan.cut) throw new Error(`${plan.stray} messages that are not on the branch you left would go too, which /tree asks about`);
+      // Agents or a window may have started while Pi summarized the branch; closing the profile would end them.
+      if (plan.removed && a.children.active) throw new Error('agents are active');
+      if (plan.removed) {
+        let made: Rewind | undefined, failure: unknown;
+        try { await stop(true); made = rewind(a.dir, a.memory, plan.cut); } catch (error) { failure = error; }
+        stopping = false;
+        try { await openProfile(a.name, ctx, { unlock: a.unlock }); }
+        catch (error) {
+          if (!made) throw error;
+          // The generation just written does not open: the profile goes back to the one it came from.
+          atomicWrite(join(a.dir, ACTIVE_MEMORY), JSON.stringify(made.previous));
+          await openProfile(a.name, ctx, {});
+          failure = error;
+        }
+        if (failure) throw failure;
+      }
+      const now = required();
+      for (const line of plan.gained) {
+        try { await saveImages(now.memory.store, line.content); }
+        catch (error) { ctx.ui.notify(`OptChat could not keep an image: ${errorText(error)}`, 'warning'); }
+        now.memory.append(line.kind, line.text, line.date, line.receipt);
+      }
+      desync = undefined;
+      const count = (n: number) => `${n} message${n === 1 ? '' : 's'}`;
+      if (plan.removed || plan.gained.length) ctx.ui.notify(`OptChat followed the tree: ${[...plan.removed ? [`${count(plan.removed)} left ${a.name}'s memory`] : [],
+        ...plan.gained.length ? [`${count(plan.gained.length)} came back`] : []].join(', ')} (${now.memory.root.length} now).${plan.removed ? ' Their branch stays in /tree: go back to it to restore them.' : ''}`, 'info');
+      else if (plan.missing) ctx.ui.notify(`${a.name}'s memory holds none of the messages on the branch you left, so it did not change. If the model still sees them, cut by hand with /optchat rewind.`, 'warning');
+    } catch (error) {
+      if (active) {
+        desync = { from, why: `OptChat's memory did not follow the tree navigation (${errorText(error)}), so it still holds what the branch dropped. Your next message or /tree navigation tries again; /optchat rewind cuts by hand.` };
+        ctx.ui.notify(desync.why, 'error');
+      } else {
+        fault = `OptChat could not reopen ${a.name} after the tree navigation: ${errorText(error)}. Restart Pi.`;
+        ctx.ui.notify(fault, 'error');
+      }
+    }
+    status(ctx);
+  };
+  // After a failed follow the branch moved on while memory did not: the next one still starts from the leaf memory matches.
+  pi.on('session_tree', (event, ctx) => following = follow(desync ? desync.from : event.oldLeafId, ctx).catch(error => { fault = errorText(error); }));
   pi.on('input', async (event, ctx) => {
+    await following;
     if (joined) {
       try {
         if (event.images?.length) throw new Error('Joining a running profile accepts text only; provide a file path for the agent to read.');
@@ -500,6 +603,8 @@ export default function optchat(pi: ExtensionAPI) {
   // Every run starts here, reports sent while Pi is idle too (Pi 1.2+).
   pi.on('before_agent_start', async (event, ctx) => {
     if (rpcWindow) { await rpcWindow.beforeRun(event); return; }
+    await following;
+    if (desync) await (following = follow(desync.from, ctx).catch(error => { fault = errorText(error); }));
     if (!active) return; // Plain Pi run: leave Pi's own prompt untouched.
     const a = active;
     flush(); run = []; logged = 0; keep = 0; view = undefined; runStarted = true; wake = event.messageType === 'custom';
@@ -511,7 +616,6 @@ export default function optchat(pi: ExtensionAPI) {
     event.systemPromptOptions.sections.instructions = `${readInstructions(a.dir)}\n\n${IMPORT_GUIDANCE}`;
     refreshContextFiles(event.systemPromptOptions);
   });
-  const DUPLICATE_REPORT = '(duplicate report, already delivered)';
   pi.on('message_end', async (event, ctx) => {
     if (!active || !runStarted) return;
     const bounded = boundedMessage(event.message);
@@ -557,10 +661,13 @@ export default function optchat(pi: ExtensionAPI) {
   pi.on('context_with_system', async (event, ctx) => {
     if (rpcWindow) return { messages: rpcWindow.context(event.messages) };
     try {
+      // A profile that closed under this session must not let Pi send its own history: memory is all a run may carry.
+      if (!active && fault) throw new Error(fault);
       if (!active) return; // Plain Pi run: pass context through unmodified.
       const a = required();
       if (importing || pendingImport(a.dir)) throw new Error('Profile is unavailable while importing.');
       if (fault) throw new Error(fault);
+      if (desync) throw new Error(desync.why);
       if (view === undefined) {
         // A misconfigured summarizer retries forever, so say why instead of spinning silently.
         let shown: string | undefined;
@@ -677,6 +784,7 @@ export default function optchat(pi: ExtensionAPI) {
     const a = required();
     for (const role of ['compactor', 'subagent'] as const) if (patch[role]) checkModel(ctx, role, patch[role]);
     applyConfig(a.dir, a.config, patch);
+    if (patch.compactor) a.memory.refreshCompactor();
   };
   /** Another app's import, through the profile socket: what /optchat import does, with the app's choices instead of the pickers. */
   const importFromApp = async (ctx: ExtensionContext, action: ImportAction, text: string) => {
@@ -712,6 +820,7 @@ export default function optchat(pi: ExtensionAPI) {
     const a = required();
     if (ctx.mode !== 'tui') throw new Error('Choosing a model requires interactive Pi or optchat-app.');
     const choice = await showModelPicker(ctx, role, settingsOptions(ctx, a));
+    if (choice && role === 'compactor') a.memory.refreshCompactor();
     if (choice) ctx.ui.notify(`${role}: ${choice.provider}/${choice.model} (${choice.thinking}); applies to new calls.`, 'info');
   };
   const inspect = async (ctx: ExtensionContext, page: InspectorPage) => {
@@ -773,6 +882,44 @@ export default function optchat(pi: ExtensionAPI) {
     else status(ctx);
     if (failure) throw failure;
   };
+  /** /optchat rewind: cuts at any message, also one no entry of this Pi session stands for, which tree navigation cannot reach.
+   * The old memory closes, a generation without the cut messages takes its place, then a new session, whose empty branch has no
+   * previous exchange to replay. */
+  const openRewind = async (ctx: ExtensionCommandContext, argument?: string) => {
+    const a = required();
+    const guard = () => {
+      if (!ctx.isIdle() || a.children.active || reports.length) throw new Error('Finish active work and pending reports before rewinding.');
+      if (pendingImport(a.dir)) throw new Error('Resume or discard the pending import before rewinding.');
+    };
+    guard();
+    const total = a.memory.root.length;
+    let id: number;
+    if (argument !== undefined) id = /^\d+$/.test(argument) ? Number(argument) : NaN;
+    else {
+      if (!ctx.hasUI) throw new Error('Use /optchat rewind <message id>.');
+      const choices = rewindChoices(a.memory);
+      if (!choices.length) throw new Error('No typed message to rewind to. Use /optchat rewind <message id>.');
+      const selected = await ctx.ui.select(`Rewind ${a.name} · this message and everything after it leave the chat`, [...choices, 'Cancel']);
+      if (!selected || selected === 'Cancel') return;
+      id = Number.parseInt(selected, 10);
+    }
+    if (!Number.isSafeInteger(id) || id < 0 || id >= total) throw new Error(`Use /optchat rewind <message id>, 0 to ${total - 1}: that message and everything after it leave the chat.`);
+    if (ctx.hasUI && !await ctx.ui.confirm(`Rewind ${a.name} to before message ${id}?`, `${total - id} of ${total} messages leave the chat. The memory as it is now stays on disk, so this can be undone.`)) return;
+    // The pickers awaited: a turn, an agent or another session may have started meanwhile.
+    if (active !== a || a.memory.root.length !== total) throw new Error('The chat changed while the rewind was open. Nothing was changed; run it again.');
+    guard();
+    importing = true;
+    let closed = false, failure: unknown;
+    try {
+      flush(); a.inbox.recover(a.memory); await checkpoints; await a.memory.close(); closed = true;
+      const done = rewind(a.dir, a.memory, id);
+      ctx.ui.notify(`Rewound ${a.name} to ${done.kept} messages. The previous memory stays at ${done.previous === '.' ? a.dir : join(a.dir, done.previous)}.`, 'info');
+    } catch (error) { failure = error; }
+    finally { importing = false; }
+    if (closed && !stopping) await ctx.newSession({ setup: async manager => { manager.appendCustomEntry(binding, { name: a.name }); } });
+    else status(ctx);
+    if (failure) throw failure;
+  };
   const command = async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
     if (remote && !remote.ended || rpcWindow) { ctx.ui.notify('Manage this profile in its original window. Here use /tell-main or /complete.', 'info'); return; }
     if (importing) throw new Error('Close the import dialog before changing profile settings.');
@@ -813,7 +960,8 @@ export default function optchat(pi: ExtensionAPI) {
     if (action === 'settings') {
       const a = required();
       if (ctx.mode !== 'tui') throw new Error('/optchat settings requires interactive Pi or optchat-app.');
-      return showSettings(ctx, settingsOptions(ctx, a));
+      await showSettings(ctx, settingsOptions(ctx, a));
+      a.memory.refreshCompactor(); return;
     }
     if (action === 'model') return pickModel(ctx, 'compactor');
     if (action === 'agents model') return pickModel(ctx, 'subagent');
@@ -830,7 +978,9 @@ export default function optchat(pi: ExtensionAPI) {
       if (ctx.hasUI) execFile(isWindows ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open', [file], error => { if (error && (!isWindows || error.code === 'ENOENT')) ctx.ui.notify(`Open ${file}`, 'info'); });
       ctx.ui.notify(file, 'info'); return;
     }
-    if (action) throw new Error('Use /optchat [profile|settings|model|agents|usage|activity|instructions|browse|import].');
+    const rewound = /^rewind(?:\s+(\S+))?$/.exec(action);
+    if (rewound) return openRewind(ctx, rewound[1]);
+    if (action) throw new Error('Use /optchat [profile|settings|model|agents|usage|activity|instructions|browse|import|rewind].');
   };
   /** A connected window, whether its agent runs in the owner (`remote`) or here (`rpcWindow`). */
   const window = (): { complete(ctx: ExtensionCommandContext): Promise<void>; tell(text: string): Promise<void> } | undefined => rpcWindow ?? remote;
@@ -845,7 +995,7 @@ export default function optchat(pi: ExtensionAPI) {
     try { await open.tell(args); } catch (error) { ctx.ui.notify(errorText(error), 'error'); }
   } });
   pi.registerCommand('optchat', { description: 'OptChat profiles, settings, models, agents, instructions, memory browser, and imports',
-    getArgumentCompletions: prefix => ['profile', 'settings', 'model', 'agents', 'agents model', 'usage', 'activity', 'instructions', 'browse', 'import'].filter(s => s.startsWith(prefix)).map(value => ({ value, label: value })),
+    getArgumentCompletions: prefix => ['profile', 'settings', 'model', 'agents', 'agents model', 'usage', 'activity', 'instructions', 'browse', 'import', 'rewind'].filter(s => s.startsWith(prefix)).map(value => ({ value, label: value })),
     handler: async (args, ctx) => {
       // `/optchat import app` is how an app's request (importFromApp) runs as a command; typed, it finds none waiting.
       const app = args.trim() === 'import app' ? appImport : undefined;

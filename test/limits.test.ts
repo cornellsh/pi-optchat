@@ -88,9 +88,9 @@ test('a request the provider turns away for a rate limit is noted with the windo
 });
 
 /** A provider whose answers come with HEADERS, as Pi's own providers hand them over, and end in `error` when one is given. */
-async function provider(dir: string, error?: string) {
+async function provider(dir: string, error?: string, id = 'optchat-test') {
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models.json'), refreshOnCreate: false });
-  runtime.registerProvider('optchat-test', {
+  runtime.registerProvider(id, {
     baseUrl: 'https://invalid.local', apiKey: 'synthetic', api: 'anthropic-messages',
     models: [{ id: 'model', name: 'Synthetic', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 1000 }],
     streamSimple(model, _context, options) {
@@ -140,3 +140,40 @@ test('and a subagent\'s, which runs in a session of its own without pi-optchat',
       while (refused ? !readLimits(dir)?.refused : !readLimits(dir) || children.active) { if (Date.now() > deadline) throw new Error('Timed out'); await new Promise(resolve => setTimeout(resolve, 10)); }
     } finally { await children.close(); }
   }));
+
+test('the compactor pause is kept for its model only, beside limits.json, and never inherits an unattributed reset', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-pause-'));
+  let selected = { provider: 'anthropic', model: 'claude', thinking: 'off' as const };
+  const registry = new ModelRegistry(await provider(dir));
+  const compress = createCompressor(registry, () => selected, { limits: dir });
+  const store = compress.pauseStore!, file = join(dir, 'compactor-pause.json');
+  assert.equal(store.key(), '["anthropic","claude"]');
+  assert.equal(store.load(), undefined, 'none yet');
+  const pause = { key: store.key(), until: NOW + 60_000, delay: 60_000, message: 'limit' };
+  store.save(pause);
+  assert.deepEqual(store.load(), pause);
+  assert.equal(readLimits(dir), undefined, 'limits.json is not touched');
+  store.save({ ...pause, until: null });
+  assert.equal(store.load()?.until, null, 'a blocked pause has no end');
+  selected = { ...selected, model: 'other' };
+  assert.equal(store.load(), undefined);
+  assert.equal(existsSync(file), false, 'another model\'s pause is removed');
+  for (const text of ['{', JSON.stringify({ ...pause, key: store.key(), delay: 'soon' })]) {
+    writeFileSync(file, text);
+    assert.equal(store.load(), undefined, text);
+    assert.equal(existsSync(file), false, text);
+  }
+  store.save({ ...pause, key: store.key() });
+  store.save(undefined);
+  assert.equal(existsSync(file), false, 'clearing removes it');
+
+  // A different Claude model/account using this profile can have written the week's exhausted bucket.
+  noteLimits(dir, { 'anthropic-ratelimit-unified-7d-status': 'rejected', 'anthropic-ratelimit-unified-7d-utilization': '1',
+    'anthropic-ratelimit-unified-7d-reset': String(Math.floor(Date.now() / 1000) + 600_000) });
+  assert.equal(readLimits(dir)?.limits[0].reached, true);
+  selected.model = 'model';
+  const failing = createCompressor(new ModelRegistry(await provider(dir, RATE_LIMITED, 'anthropic')), () => selected, { limits: dir });
+  await assert.rejects(failing({ source: 'x'.repeat(600), context: '', part: { l: 0, i: 0 }, images: [] }, new AbortController().signal),
+    { name: 'ProviderPause', kind: 'rate', until: undefined });
+  assert.equal(createCompressor(registry, () => selected).pauseStore, undefined, 'no profile folder, nothing saved');
+});

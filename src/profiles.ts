@@ -18,8 +18,8 @@ export const dataHome = () => resolve(process.env.OPTCHAT_HOME ?? join(homedir()
 export interface ProfileConfig extends Settings { compactor: ModelChoice; subagent: ModelChoice; main?: ModelChoice }
 /** A new profile's config. One shared object: copy it, don't change it. */
 export const defaults: ProfileConfig = {
-  compactor: { provider: 'anthropic', model: 'claude-sonnet-5-5', thinking: 'medium' },
-  subagent: { provider: 'anthropic', model: 'claude-opus-5-5', thinking: 'high' },
+  compactor: { provider: 'anthropic', model: 'claude-haiku-5-5', thinking: 'medium' },
+  subagent: { provider: 'anthropic', model: 'claude-opus-5-6', thinking: 'high' },
   ...DEFAULT_SETTINGS,
 };
 const PROFILE_NAME = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -32,6 +32,8 @@ export function listProfiles(home = dataHome()) {
   const root = join(home, 'profiles');
   return existsSync(root) ? readdirSync(root, { withFileTypes: true }).filter(f => f.isDirectory() && PROFILE_NAME.test(f.name)).map(f => f.name).sort() : [];
 }
+/** A topic tab's profile (pi-config scripts/topic): reopened by its own command, never offered as a profile to work in. */
+export const isTopic = (name: string, home = dataHome()) => existsSync(join(home, 'profiles', name, 'topic.json'));
 /** The file in a profile that names its active memory generation. */
 export const ACTIVE_MEMORY = 'active-memory.json';
 /** A memory generation's directory in profile `dir`: `.` is the profile itself, the others are imports' `memories/<id>`. */
@@ -115,7 +117,7 @@ export function lastProfile() {
   try { const name = readFileSync(join(dataHome(), 'last-profile'), 'utf8').trim(); return listProfiles().includes(name) ? name : undefined; }
   catch { return undefined; }
 }
-export function rememberProfile(name: string) { atomicWrite(join(dataHome(), 'last-profile'), name); }
+export function rememberProfile(name: string) { if (!isTopic(name)) atomicWrite(join(dataHome(), 'last-profile'), name); }
 
 export class ProfileBusyError extends Error {
   constructor(readonly owner: string) { super(`Profile already running: ${owner}`); }

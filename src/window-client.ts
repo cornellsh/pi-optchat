@@ -33,7 +33,7 @@ export interface LiveState { state: string; model: string; streaming?: Assistant
  */
 export interface WindowEvent {
   kind: 'event'; name: 'started' | 'message' | 'status' | 'finished'; text: string; from?: 'user' | 'agent';
-  message?: WindowMessage; live?: LiveState;
+  replay?: boolean; message?: WindowMessage; live?: LiveState;
   /** On `started` in an attached window: the subagent's spawn title, if it has one. */
   title?: string;
 }
@@ -52,7 +52,7 @@ function parse(value: unknown): Frame {
   if (!record(value)) throw new Error('Invalid window message');
   const name = value.name, action = value.action, from = value.from;
   if (value.kind === 'event' && (name === 'started' || name === 'message' || name === 'status' || name === 'finished') && typeof value.text === 'string')
-    return { kind: 'event', name, text: value.text, from: from === 'user' || from === 'agent' ? from : undefined,
+    return { kind: 'event', name, text: value.text, replay: value.replay === true || undefined, from: from === 'user' || from === 'agent' ? from : undefined,
       message: isMessage(value.message) ? value.message : undefined, live: isLive(value.live) ? value.live : undefined,
       title: typeof value.title === 'string' ? value.title : undefined };
   if (typeof value.id !== 'number' || !Number.isSafeInteger(value.id)) throw new Error('Invalid request ID');
@@ -68,19 +68,27 @@ function parse(value: unknown): Frame {
   throw new Error('Invalid window message');
 }
 
-/** Local JSONL protocol, bounded before parsing. On POSIX the socket file is mode 0600, so only its OS user can connect; a Windows named pipe has no file permissions, so its hashed profile name is the only separation. */
-export function wire(socket: Socket, receive: (frame: Frame) => void) {
+/**
+ * Local JSONL protocol, bounded before parsing. On POSIX the socket file is mode 0600, so only its OS user can connect; a Windows named pipe has no file permissions, so its hashed profile name is the only separation.
+ * Closing a connected window's socket ends its agent, so only a broken stream closes it (an unbounded line). A frame this
+ * version cannot read goes to `invalid`, and an error thrown while handling a frame goes to `failed`; both sides decide what
+ * that means instead of dropping the conversation (a newer peer's event, or a renderer bug, used to end the agent).
+ */
+export function wire(socket: Socket, receive: (frame: Frame) => void, invalid: (line: string, error: Error) => void, failed: (error: Error) => void) {
   let buffer = '';
   socket.setEncoding('utf8');
   socket.on('error', () => {});
   socket.on('data', (text: string) => {
     buffer += text;
-    if (buffer.length > 4_000_000) { socket.destroy(); return; }
     let newline: number;
     while ((newline = buffer.indexOf('\n')) >= 0) {
+      if (newline > 4_000_000) { socket.destroy(); return; }
       const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
-      try { receive(parse(JSON.parse(line))); } catch { socket.destroy(); return; }
+      let frame: Frame;
+      try { frame = parse(JSON.parse(line)); } catch (error) { invalid(line, error instanceof Error ? error : new Error(String(error))); continue; }
+      try { receive(frame); } catch (error) { failed(error instanceof Error ? error : new Error(String(error))); }
     }
+    if (buffer.length > 4_000_000) socket.destroy();
   });
   return (frame: Frame) => {
     if (socket.destroyed) return;
@@ -89,17 +97,23 @@ export function wire(socket: Socket, receive: (frame: Frame) => void) {
   };
 }
 
-export async function connectWindow(directory: string, event: (event: WindowEvent) => void, disconnected: () => void, connectTimeout = 5000) {
+/**
+ * `problem` hears about frames this window could not read or handle. They are skipped, never a reason to disconnect:
+ * disconnecting ends the agent. Without it they go to stderr.
+ */
+export async function connectWindow(directory: string, event: (event: WindowEvent) => void, disconnected: () => void, connectTimeout = 5000,
+  problem: (error: Error) => void = error => { process.stderr.write(`OptChat window: ${error.message}\n`); }) {
   const socket = createConnection(profileSocket(directory, 'windows'));
   let next = 0;
   const pending = new Map<number, { resolve: (text?: string) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
   const send = wire(socket, frame => {
     if (frame.kind === 'event') { event(frame); return; }
-    if (frame.kind !== 'reply') { socket.destroy(); return; }
-    const request = pending.get(frame.id); if (!request) return;
+    if (frame.kind !== 'reply') return; // The owner never sends requests.
+    const request = pending.get(frame.id); if (!request) return; // A reply that arrived after its request timed out.
     clearTimeout(request.timer); pending.delete(frame.id);
     if (frame.error) request.reject(new Error(frame.error)); else request.resolve(frame.text);
-  });
+  }, (line, error) => problem(new Error(`Skipped a message from the original window that this version cannot read (${error.message}): ${line.slice(0, 200)}`)),
+  error => problem(new Error(`Could not show an update from the agent: ${error.message}`)));
   socket.on('close', () => {
     for (const request of pending.values()) { clearTimeout(request.timer); request.reject(new Error('Connection to the original Pi window was lost')); }
     pending.clear(); disconnected();
@@ -120,7 +134,10 @@ export async function connectWindow(directory: string, event: (event: WindowEven
       if (text && text.length > limit) throw new Error(`Connected-window messages are limited to ${limit.toLocaleString('en')} characters`);
       const id = next++;
       return await new Promise<string | undefined>((resolve, reject) => {
-        const timer = setTimeout(() => { pending.delete(id); reject(new Error('Owner response timed out; closing this connection')); socket.destroy(); }, options.timeout ?? 120_000);
+        // A slow answer fails this request only. Closing the socket here used to end the conversation and its agent;
+        // a dead owner closes the socket itself, which `close` reports. A late reply finds no pending request and is ignored.
+        const timeout = options.timeout ?? 120_000;
+        const timer = setTimeout(() => { pending.delete(id); reject(new Error(`The original Pi window timed out: no answer within ${Math.round(timeout / 1000)} s. This window stays connected; ${action === 'say' ? 'the message may still arrive, so check before sending it again' : 'try again'}.`)); }, timeout);
         pending.set(id, { resolve, reject, timer });
         send({ kind: 'request', id, action, text, cwd, activeOnly: options.activeOnly, from: options.from,
           ...(options.undelivered?.length ? { undelivered: options.undelivered } : {}),

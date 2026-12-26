@@ -1,6 +1,7 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { record } from './core/cache.ts';
+import type { PauseState } from './core/memory.ts';
 import { atomicWrite } from './store.ts';
 
 /** The windows a subscription's use is counted in, as the provider names them: five hours, seven days, and extra-usage spend (`overage`). */
@@ -38,6 +39,37 @@ export function readLimits(directory: string): Limits | undefined {
     const saved: unknown = JSON.parse(readFileSync(file(directory), 'utf8'));
     return valid(saved) ? saved : undefined;
   } catch { return undefined; }
+}
+
+const pauseFile = (directory: string) => join(directory, 'compactor-pause.json');
+const pauseState = (value: unknown): value is PauseState => record(value) && typeof value.key === 'string'
+  && (value.until === null || Number.isFinite(value.until)) && typeof value.delay === 'number' && Number.isFinite(value.delay) && value.delay >= 0 && typeof value.message === 'string';
+/** The compactor's limit pause, in its own file so the app's limits snapshot stays as the provider gave it. A pause for another
+ * provider or model, or a file that is not one, is removed when read. A failed write is ignored: memory still pauses. */
+export function pauseStore(directory: string, key: () => string) {
+  const path = pauseFile(directory);
+  const remove = () => { try { rmSync(path, { force: true }); } catch { /* A mismatched record is still ignored on load. */ } };
+  return {
+    key,
+    load(): PauseState | undefined {
+      let saved: unknown;
+      try { saved = JSON.parse(readFileSync(path, 'utf8')); } catch (error) {
+        if (error instanceof SyntaxError) remove();
+        return undefined;
+      }
+      if (pauseState(saved) && saved.key === key()) return saved;
+      remove();
+      return undefined;
+    },
+    save(state: PauseState | undefined) {
+      if (!state) return remove();
+      try {
+        const raw = JSON.stringify(state);
+        atomicWrite(path, raw);
+        atomicWrite(join(directory, 'last-compactor-error.json'), raw);
+      } catch { /* The in-memory pause remains active. */ }
+    },
+  };
 }
 
 /** Keeps the latest: `limits.json` in the profile's folder, replaced whole. Only the Pi that holds the profile calls these two,

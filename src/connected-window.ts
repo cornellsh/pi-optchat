@@ -8,7 +8,7 @@ import { isReport, reportBox } from './report-message.ts';
 import { statusState, windowTitle, type WindowState } from './title.ts';
 
 /** `turn` is one finished reply of the agent with the results of its tool calls, drawn like Pi draws its own turns. */
-type Details = { from?: WindowEvent['from']; turn?: AgentMessage[] };
+type Details = { replay?: boolean; from?: WindowEvent['from']; turn?: AgentMessage[] };
 
 /**
  * One transcript for the window, shared by the chat and the live widget, so tool calls keep their timings when they settle into the chat.
@@ -53,9 +53,15 @@ class LiveTurn implements Component {
   live?: LiveState;
   constructor(readonly tui: TUI, private readonly theme: Theme) {
     this.loader = new Loader(tui, text => theme.fg('accent', text), text => theme.fg('muted', text), 'Working');
+    // Pi's Loader starts animating as it is built, which redrew the whole window every 80 ms even while nothing spun.
+    // update() starts it only while working.
+    this.loader.stop();
     // Running tools show their elapsed time, which only moves when they are redrawn.
-    this.timer = setInterval(() => { if (this.live?.tools.length) this.update(); }, 1000); this.timer.unref();
+    this.timer = setInterval(() => { if (this.live?.tools.length) this.safeUpdate(); }, 1000); this.timer.unref();
   }
+  /** A drawing error must not escape a timer: it would take this whole Pi down, and with it the conversation. */
+  onError: (error: unknown) => void = () => {};
+  safeUpdate() { try { this.update(); } catch (error) { this.onError(error); } }
   private readonly timer: ReturnType<typeof setInterval>;
   update() {
     const streaming = this.live?.streaming;
@@ -84,23 +90,47 @@ class LiveTurn implements Component {
   dispose() { clearInterval(this.timer); this.loader.stop(); }
 }
 
+/** Fast enough to read as live (Pi's own spinner frame is 80 ms), slow enough that a big tool box cannot fall behind. */
+const REDRAW_MS = 100;
+
 export async function openConnectedWindow(pi: ExtensionAPI, ctx: ExtensionContext, profile: string, setTitle: (title: string) => void = title => ctx.ui.setTitle(title), agentId?: string, activeOnly = false) {
   // Each window draws with its own transcript, so nothing from an earlier window carries over.
   transcript = undefined;
-  let label: string | undefined, started = false, ended = false, liveTurn: LiveTurn | undefined, live: LiveState | undefined, turn: AgentMessage[] = [];
+  let replay: boolean | undefined, reopened = false, label: string | undefined, started = false, ended = false, liveTurn: LiveTurn | undefined, live: LiveState | undefined, turn: AgentMessage[] = [];
   const title = (state: WindowState) => setTitle(windowTitle(profile, state, label));
   const display = (text: string, details: Details = {}) => pi.sendMessage<Details>({ customType: 'optchat-connected', content: text, display: true, details }, { triggerTurn: false });
-  const refresh = () => { if (liveTurn) { liveTurn.turn = turn; liveTurn.live = live; liveTurn.update(); } };
+  /** Each problem is shown once per window, so a renderer bug on every frame does not bury the chat in notices. */
+  const problems = new Set<string>();
+  const problem = (error: unknown) => {
+    const text = error instanceof Error ? error.message : String(error);
+    if (problems.has(text) || problems.size >= 20) return;
+    problems.add(text); ctx.ui.notify(text, 'warning');
+  };
+  /**
+   * Status frames arrive every 150 ms and each one redraws the whole live turn. On a loaded machine a large tool box
+   * (a file being written) takes longer than that to draw, so frames are read as they come and only the newest is drawn,
+   * at most every REDRAW_MS. Reading never waits for drawing, which keeps the owner's queue for this window empty.
+   */
+  let redraw: ReturnType<typeof setTimeout> | undefined, drawn = 0;
+  const draw = () => {
+    redraw = undefined; drawn = Date.now();
+    if (!liveTurn) return;
+    liveTurn.turn = turn; liveTurn.live = live;
+    try { liveTurn.update(); } catch (error) { problem(new Error(`Could not draw the live turn: ${error instanceof Error ? error.message : String(error)}`)); }
+  };
+  const refresh = () => { if (!redraw) redraw = setTimeout(draw, Math.max(0, drawn + REDRAW_MS - Date.now())); };
   /** A reply moves into the chat once all its tool calls have results, as Pi's own chat does when a tool finishes. */
   const commit = () => {
     if (!turn.length) return;
     const [reply] = turn;
-    display(reply.role === 'assistant' ? reply.content.flatMap(p => p.type === 'text' ? [p.text] : []).join('\n') : '', { from: 'agent', turn });
+    display(reply.role === 'assistant' ? reply.content.flatMap(p => p.type === 'text' ? [p.text] : []).join('\n') : '', { from: 'agent', turn, replay });
     turn = [];
   };
   const settled = () => { const done = new Set(turn.flatMap(m => m.role === 'toolResult' ? [m.toolCallId] : [])); return turn.length > 0 && toolCalls(turn[0]).every(id => done.has(id)); };
-  const showLive = () => ctx.ui.setWidget('optchat-connected', (tui, theme) => { view(tui); liveTurn = new LiveTurn(tui, theme); refresh(); return liveTurn; });
-  const hideLive = () => { live = undefined; liveTurn = undefined; ctx.ui.setWidget('optchat-connected', undefined); };
+  const showLive = () => ctx.ui.setWidget('optchat-connected', (tui, theme) => {
+    view(tui); liveTurn = new LiveTurn(tui, theme); liveTurn.onError = problem; refresh(); return liveTurn;
+  });
+  const hideLive = () => { live = undefined; liveTurn = undefined; if (redraw) clearTimeout(redraw); redraw = undefined; ctx.ui.setWidget('optchat-connected', undefined); };
   const connection = await connectWindow(profilePath(profile), event => {
     if (event.name === 'started') {
       label = event.title; started = true; showLive(); title('working');
@@ -110,7 +140,7 @@ export async function openConnectedWindow(pi: ExtensionAPI, ctx: ExtensionContex
       // The tab says working exactly when the spinner spins.
       if (!ended && live) title(statusState(live.state, live.agents));
     } else if (event.message?.role === 'assistant') {
-      commit(); turn = [event.message];
+      commit(); replay = event.replay; turn = [event.message];
       if (settled()) commit();
       refresh();
     } else if (event.message?.role === 'toolResult') {
@@ -118,7 +148,7 @@ export async function openConnectedWindow(pi: ExtensionAPI, ctx: ExtensionContex
       refresh();
     } else {
       commit();
-      display(event.text, { from: event.from });
+      display(event.text, { from: event.from, replay: event.replay });
       if (event.name === 'finished') {
         ended = true; hideLive(); title('done');
         ctx.ui.setStatus('optchat', `OptChat: ${profile} · conversation ended · /complete to exit`);
@@ -128,12 +158,12 @@ export async function openConnectedWindow(pi: ExtensionAPI, ctx: ExtensionContex
     if (ended) return;
     ended = true; commit(); hideLive();
     ctx.ui.setStatus('optchat', `OptChat: ${profile} · disconnected`); title('disconnected');
-    ctx.ui.notify(agentId ? 'Detached from the background agent. Closing this window does not stop it; no local agent will run here.'
+    ctx.ui.notify(agentId && !reopened ? 'Detached from the background agent. Closing this window does not stop it; no local agent will run here.'
       : 'Connection closed. If you sent a task here, the main agent gets its handoff when the profile next opens. Use /new to start over: once a profile is chosen as for any new session, a profile still open elsewhere offers Connect again, and a free one opens here.', 'info');
-  });
+  }, undefined, problem);
   if (agentId) {
-    display(`Opening existing agent ${agentId}. Messages go to that same agent; /tell-main contacts the main agent. /complete or closing this window only detaches. The original Pi window must remain open.`);
-    try { await connection.request('attach', agentId, undefined, { activeOnly }); }
+    display(`Opening existing agent ${agentId}. Messages go to that same agent; /tell-main contacts the main agent. The original Pi window must remain open.`);
+    try { reopened = await connection.request('attach', agentId, undefined, { activeOnly }) === 'reopened'; display(reopened ? 'Reopened. Closing ends this conversation.' : 'Closing only detaches.'); }
     catch (error) {
       ended = true; connection.close(); hideLive();
       if (!started && error instanceof Error && error.message === 'Connection to the original Pi window was lost')
@@ -170,7 +200,7 @@ export async function openConnectedWindow(pi: ExtensionAPI, ctx: ExtensionContex
     },
     async tell(text: string) { await connection.request('tell-main', text); },
     async complete() {
-      ctx.ui.setWorkingMessage(agentId ? 'Detaching from background agent…' : 'Ending conversation and preparing handoff…');
+      ctx.ui.setWorkingMessage(agentId && !reopened ? 'Detaching from background agent…' : 'Ending conversation and preparing handoff…');
       try {
         if (started && !ended) await connection.request('complete');
         ended = true; connection.close(); ctx.shutdown();

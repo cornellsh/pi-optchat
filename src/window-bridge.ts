@@ -21,11 +21,29 @@ const SHORTENED = '\n[Display shortened; full text is saved in the transcript.]'
 /** Stays under the 4 MB frame bound even when JSON escapes some characters. */
 const ANSWER_LIMIT = 1_000_000;
 const shorten = (text: string, limit: number) => text.length > limit ? `${text.slice(0, limit)}${SHORTENED}` : text;
-/** Long text parts are cut and images dropped: the window only draws them, the owner keeps the full transcript. */
+/** The window only draws tool arguments, so a long string in them (a file being written) is cut like a long text part. */
+function clipArgs(value: unknown, depth = 0): unknown {
+  if (typeof value === 'string') return shorten(value, 50_000);
+  if (depth >= 4) return value;
+  if (Array.isArray(value)) return value.map(item => clipArgs(item, depth + 1));
+  return record(value) ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, clipArgs(item, depth + 1)])) : value;
+}
+/**
+ * Long text, thinking and tool arguments are cut and images dropped: the window only draws them, the owner keeps the full transcript.
+ * A streaming tool call also carries the provider's scratch copy of its arguments (`partialJson`, `partialArgs`), which doubled
+ * every status frame of a large `write`; the window never reads it.
+ */
 function clipContent(content: unknown): unknown {
   if (!Array.isArray(content)) return content;
-  return content.map(part => !record(part) ? part : part.type === 'text' && typeof part.text === 'string' ? { ...part, text: shorten(part.text, 50_000) }
-    : part.type === 'image' ? { type: 'text', text: '[image]' } : part);
+  return content.map(part => {
+    if (!record(part)) return part;
+    if (part.type === 'text' && typeof part.text === 'string') return { ...part, text: shorten(part.text, 50_000) };
+    if (part.type === 'thinking' && typeof part.thinking === 'string') return { ...part, thinking: shorten(part.thinking, 50_000) };
+    if (part.type === 'image') return { type: 'text', text: '[image]' };
+    if (part.type === 'toolCall') return Object.fromEntries(Object.entries(part).filter(([key]) => !key.startsWith('partial'))
+      .map(([key, value]) => [key, key === 'arguments' ? clipArgs(value) : value]));
+    return part;
+  });
 }
 const clip = <M extends WindowMessage>(message: M) => ({ ...message, content: clipContent(message.content) }) as M;
 const clipOutput = (output: unknown) => record(output) ? { ...output, content: clipContent(output.content) } : output;
@@ -35,6 +53,14 @@ const clipOutput = (output: unknown) => record(output) ? { ...output, content: c
  * instead of throwing inside the status timer, which would take the owner's Pi down with it.
  */
 const fits = (value: unknown) => { try { return JSON.stringify(value).length < 1_000_000; } catch { return false; } };
+/**
+ * A status frame replaces the one before it, so while the window has this much unread it gets none: it is busy drawing
+ * (a big tool box on a loaded machine) or stopped reading (Ctrl+Z). The next tick after it catches up sends the newest state.
+ * Before this, every 150 ms tick queued another frame until the 4 MB bound below cut the connection and ended the agent.
+ */
+const STATUS_BACKLOG = 256_000;
+/** Replayed or finished messages wait at this backlog, and continue from the same cursor on a later tick. */
+const MESSAGE_BACKLOG = 1_000_000;
 
 /** Call only while holding the profile lock. The owner hosts every child session. */
 export async function serveWindows(directory: string, children: Children, available: () => boolean,
@@ -48,7 +74,7 @@ export async function serveWindows(directory: string, children: Children, availa
   const server = createServer(socket => {
     if (closing) { socket.destroy(); return; }
     connections.add(socket);
-    let child: string | undefined, attached = false, remote = false, cursor = 0, firstUser = true, lastStatus = '';
+    let child: string | undefined, attached = false, remote = false, cursor = 0, replayEnd = 0, firstUser = true, lastStatus = '';
     let disconnect: (() => void) | undefined;
     // `finished`: an attached agent ended, and the view takes only `resume`, which the app's client sends (Pi's terminal attach
     // just reads a finished agent), until the agent is live again. `closing`: the view takes nothing more.
@@ -61,7 +87,7 @@ export async function serveWindows(directory: string, children: Children, availa
     // A refusal is thrown before the abort starts, so it is already settled and wins the race.
     const started = <T>(action: Promise<T>) => { track(action.then(() => {})); return Promise.race([action, undefined]); };
     const send = wire(socket, frame => {
-      if (frame.kind !== 'request') { socket.destroy(); return; }
+      if (frame.kind !== 'request') return; // Windows only send requests; a stray frame changes nothing.
       queue = queue.then(async () => {
         try {
           if (socket.destroyed || phase === 'closing' || phase === 'finished' && frame.action !== 'resume') throw new Error('Conversation is closing');
@@ -94,6 +120,14 @@ export async function serveWindows(directory: string, children: Children, availa
             if (!id || !/^[a-zA-Z0-9-]+$/.test(id)) throw new Error('An exact agent ID is required');
             const info = children.history.records.get(id);
             if (!info) throw new Error(`No subagent ${id} in this profile`);
+            if (info.connected && !frame.activeOnly && !isRemoteWindow(info) && !children.live(id)) {
+              await children.reopen(id, controller.signal); child = id;
+              if (socket.destroyed) { await children.finish(id, closing ? 'owner-stopped' : 'disconnected'); return; }
+              send({ kind: 'event', name: 'started', text: id, title: info.title });
+              const prior = children.retained(id); replayEnd = prior.filter(m => ['user', 'assistant', 'toolResult'].includes(m.role)).length;
+              drainMessages(prior, info);
+              send({ kind: 'reply', id: frame.id, text: 'reopened' }); return;
+            }
             if (info.connected) throw new Error(`${id} already belongs to a connected window; attach to a background subagent instead`);
             if (frame.activeOnly && (!children.live(id) || !['running', 'waiting', 'paused'].includes(info.state)))
               throw new Error(`Subagent ${id} is no longer available in the menu. Refresh and choose a live agent.`);
@@ -103,6 +137,7 @@ export async function serveWindows(directory: string, children: Children, availa
             // Other views (the main window's Agents page, other terminals) stay open alongside it.
             attached = true; child = id; finalMessages = live ? undefined : messages;
             send({ kind: 'event', name: 'started', text: child, title: info.title });
+            replayEnd = messages.filter(m => ['user', 'assistant', 'toolResult'].includes(m.role)).length;
             drainMessages(messages, info);
           } else if (frame.action === 'register') {
             if (child) throw new Error('This window already has a conversation');
@@ -192,7 +227,13 @@ export async function serveWindows(directory: string, children: Children, availa
         } catch (error) { send({ kind: 'reply', id: frame.id, error: errorText(error) }); }
       });
       track(queue);
-    });
+    }, (line, error) => {
+      // A request this version does not know (a newer window) gets an error reply, so the window can say so and carry on.
+      // Without a request ID there is no one to answer, and the line is skipped.
+      let id: unknown;
+      try { id = (JSON.parse(line) as { id?: unknown }).id; } catch { /* not JSON */ }
+      if (typeof id === 'number' && Number.isSafeInteger(id)) send({ kind: 'reply', id, error: `Unsupported window request: ${shorten(line, 200)} (${errorText(error)}). Update OptChat in this window or in the original one.` });
+    }, () => {});
     /** Main-agent guidance and child reports reach the session as user messages too; only what the user sent, from any view, shows as theirs. */
     const drainMessages = (messages: AgentMessage[], info: RunInfo) => {
       // The window's handoff, written once the conversation ended, is for the main agent: the window shows the conversation only.
@@ -203,7 +244,8 @@ export async function serveWindows(directory: string, children: Children, availa
       // retained messages are only ever appended (unlike Pi's projection, which compaction and retries replace).
       let batch = 0;
       while (cursor < displayable.length) {
-        if (batch++ >= 32 || socket.writableLength > 1_000_000) return false;
+        if (batch++ >= 32 || socket.writableLength > MESSAGE_BACKLOG) return false;
+        const replay = cursor < replayEnd || undefined;
         const message = displayable[cursor++];
         let text = message.role === 'toolResult' ? '' : textContent(message.content);
         const task = message.role === 'user' && firstUser;
@@ -215,12 +257,12 @@ export async function serveWindows(directory: string, children: Children, availa
           const typed = info.guidance.flatMap(g => g.from === 'user' && g.sent ? [{ sent: g.sent, text: g.text }] : []).sort((a, b) => b.sent.length - a.sent.length);
           for (const g of typed) text = text.replaceAll(g.sent, () => g.text);
           const yours = task || text.startsWith(INTERRUPTED) || info.guidance.some(g => g.from === 'user' && g.text === text.trim());
-          if (text) send({ kind: 'event', name: 'message', from: yours ? 'user' : undefined, text: shorten(text, 200_000) });
+          if (text) send({ kind: 'event', name: 'message', replay, from: yours ? 'user' : undefined, text: shorten(text, 200_000) });
           continue;
         }
         const clipped = clip(message);
-        if (fits(clipped)) send({ kind: 'event', name: 'message', from: message.role === 'assistant' ? 'agent' : undefined, text: shorten(text, 200_000), message: clipped });
-        else if (text) send({ kind: 'event', name: 'message', from: 'agent', text: shorten(text, 200_000) });
+        if (fits(clipped)) send({ kind: 'event', name: 'message', replay, from: message.role === 'assistant' ? 'agent' : undefined, text: shorten(text, 200_000), message: clipped });
+        else if (text) send({ kind: 'event', name: 'message', replay, from: 'agent', text: shorten(text, 200_000) });
       }
       return true;
     };
@@ -242,13 +284,13 @@ export async function serveWindows(directory: string, children: Children, availa
       const text = `${info.state === 'waiting' ? 'Awaiting user or child reports' : info.state} · ${info.model}\n${working ? [...working.tools.values()].map(t => t.name).join(', ') : ''}\n${preview}`;
       let state: LiveState = { state: info.state, model: info.model,
         streaming: isAssistant(working?.streaming) ? clip(working.streaming) : undefined,
-        tools: working ? [...working.tools].map(([id, t]) => ({ id, name: t.name, args: t.args, output: clipOutput(t.output), started: t.started })) : [],
+        tools: working ? [...working.tools].map(([id, t]) => ({ id, name: t.name, args: clipArgs(t.args), output: clipOutput(t.output), started: t.started })) : [],
         // A finished child counts until its report has reached this agent, so the agent never looks idle in between.
         agents: [...children.history.records.values()].filter(run => run.parentId === child && (isActiveRun(run) || children.live(run.id))).length,
         queued: info.guidance.flatMap(g => g.state === 'queued' && g.from === 'user' ? [g.text.slice(0, 1000)] : []) };
       if (!fits(state)) state = { ...state, streaming: undefined, tools: state.tools.map(t => ({ ...t, args: {}, output: undefined })) };
       const status = JSON.stringify(state);
-      if (status !== lastStatus) { lastStatus = status; send({ kind: 'event', name: 'status', text, live: state }); }
+      if (status !== lastStatus && socket.writableLength <= STATUS_BACKLOG) { lastStatus = status; send({ kind: 'event', name: 'status', text, live: state }); }
       if (!live && (attached && !isActiveRun(info) || info.handoff?.delivered)) {
         try { if (!drainMessages(finalMessages ??= children.retained(child), info)) return; }
         catch (error) { send({ kind: 'event', name: 'message', text: `Could not read the final transcript: ${errorText(error)}` }); }

@@ -259,12 +259,15 @@ export function optchat({ memory, conversation: id = ROOT_CONVERSATION_ID, promp
   // Other conversations that keep the extension are children started from a snapshot: their view is in their first input.
   const text = doc(true), childPrompt = `${CHILD}\n\n${doc(false)}`;
 
+  // pi-durable 1.8 reads `kind`, 1.5/1.6 test for a `decline` key; one object satisfies both.
+  const DECLINE = { kind: 'decline', decline: true } as { readonly kind: 'decline' };
+
   return {
     extension: defineExtension({
       name: 'optchat',
       tools,
       sections: [section('optchat', ({ conversationId }) => conversationId === id ? text : childPrompt, { tag: false })],
-      hooks: [hook(GenerationTask, { beforeRequest, beforeProviderRequest }), hook(ToolTask, { afterTool }), hook(CompactionTask, { beforeCompact: (_compaction, api) => api.conversationId === id ? { decline: true } : undefined })],
+      hooks: [hook(GenerationTask, { beforeRequest, beforeProviderRequest }), hook(ToolTask, { afterTool }), hook(CompactionTask, { beforeCompact: (_compaction, api) => api.conversationId === id ? DECLINE : undefined })],
       tasks: [Remember],
     }),
     /** The first input of a child conversation that sees OptChat's memory as the conversation's next request would: the view (with

@@ -56,7 +56,7 @@ async function fixture(contextWindow = 1_000_000, maxTokens = 64_000) {
       const stream = createAssistantMessageEventStream();
       const last = context.messages.at(-1);
       const text = textContent(last && 'content' in last ? last.content : '');
-      const summary = text.includes('Prior handoff:'), handoff = context.messages.some(m => m.role === 'user' && textContent(m.content).startsWith(HANDOFF_REQUEST));
+      const summary = text.includes('Prior handoff:'), handoff = context.messages.slice(context.messages.findLastIndex(m => m.role === 'user')).some(m => m.role === 'user' && textContent(m.content).startsWith(HANDOFF_REQUEST));
       contexts.push({ messages: context.messages.map(m => JSON.stringify(m)), handoff });
       if (summary) summaries.push(text); else if (!handoff) requests.push(text);
       if (summary) summaryOptions.push({ maxTokens: options?.maxTokens, systemPrompt: textContent(context.messages.find(m => m.role === 'system')?.content) });
@@ -1625,4 +1625,36 @@ test('a parent guides only its own children, and only a window running its own a
     await until(() => f.children.history.records.get(other)?.state === 'completed');
     await assert.rejects(f.children.guide(id, other, 'Do more.'), /only guide your own children/);
   } finally { client.close(); await close(); await f.close(); }
+});
+
+test('an ended connected conversation reopens and hands off again', async () => {
+  const f = await fixture();
+  const close = await serveWindows(f.dir, f.children, () => true, async text => { f.reports.push(text); });
+  const one = await connectWindow(f.dir, () => {}, () => {});
+  const events: WindowEvent[] = [];
+  let two: Awaited<ReturnType<typeof connectWindow>> | undefined;
+  try {
+    await one.request('start', 'Investigate this repository.', f.dir);
+    const id = f.children.history.list()[0].id;
+    await until(() => f.children.history.records.get(id)?.state === 'waiting');
+    one.close();
+    await until(() => f.children.history.records.get(id)?.handoff?.delivered === true);
+    assert.equal(f.children.history.records.get(id)?.state, 'interrupted');
+    two = await connectWindow(f.dir, e => events.push(e), () => {});
+    assert.equal(await two.request('attach', id), 'reopened');
+    assert.ok(events.some(e => e.replay === true && e.from === 'user' && e.text === 'Investigate this repository.'), 'earlier history is replayed');
+    assert.equal(f.children.history.records.get(id)?.state, 'paused');
+    assert.equal(f.children.history.records.get(id)?.handoff, undefined);
+    assert.match(f.reports.at(-1) ?? '', /reopened/);
+    const third = await connectWindow(f.dir, () => {}, () => {});
+    try { await assert.rejects(third.request('attach', id), /belongs to a connected window/); } finally { third.close(); }
+    await two.request('say', 'Correction: keep the existing API.');
+    await until(() => f.children.messages(id).some(m => m.role === 'assistant' && textContent(m.content) === 'Reply: Correction: keep the existing API.'));
+    assert.ok(f.children.messages(id).some(m => m.role === 'user' && textContent(m.content).includes('Investigate this repository.')), 'the model still sees the old transcript');
+    assert.equal(f.children.history.records.size, 1, 'same ID, no new run');
+    await two.request('complete');
+    await until(() => f.children.history.records.get(id)?.handoff?.delivered === true);
+    assert.equal(f.children.history.records.get(id)?.state, 'completed');
+    assert.match(f.reports.at(-1) ?? '', /completed by user/);
+  } finally { one.close(); two?.close(); await close(); await f.close(); }
 });

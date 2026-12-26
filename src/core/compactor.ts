@@ -3,6 +3,10 @@ import { COMPACT, compaction, IMPORT_GUIDANCE, tooLong } from './prompts.ts';
 import { bytes, cut, NODE, Refused, type Compressor } from './memory.ts';
 import { cachePayload, splitView } from './cache.ts';
 import { ref } from './images.ts';
+import { providerPause } from './provider-pause.ts';
+
+/** pi-ai adapters that send their HTTP requests through `options.fetch`, so a refused request's headers can be read. */
+const FETCHING = new Set<string>(['anthropic-messages', 'openai-completions', 'openai-responses', 'azure-openai-responses']);
 
 /** The longest line kept without asking again, unless the host sets its own (Pi's "Summary size tolerance"). */
 export const ACCEPTED_BYTES = NODE * 1.25;
@@ -72,7 +76,7 @@ export interface CompressorOptions {
 }
 
 /** Builds summary lines with the model `model` resolves. The model is asked for 512 bytes. */
-export function createCompressor({ model: resolve, retryable, onUsage = () => {}, onHeaders, accepted = () => ACCEPTED_BYTES, retryDelays,
+export function createCompressor({ model: resolve, retryable: hostRetryable, onUsage = () => {}, onHeaders, accepted = () => ACCEPTED_BYTES, retryDelays,
   system = COMPACT }: CompressorOptions): Compressor {
   const gate = primeFirst();
   return async (input, signal) => {
@@ -91,26 +95,44 @@ export function createCompressor({ model: resolve, retryable, onUsage = () => {}
     const view = splitView(input.context);
     const prefix = model.api === 'anthropic-messages' && view.length > 1 ? `${model.provider}/${model.id}/${thinking ?? 'off'}\n${view.slice(0, -1).join('')}` : undefined;
     const tries: string[] = [];
+    // The latest response, read before its error is flattened into text.
+    let response: { status: number; headers: Record<string, string> } | undefined;
+    const pause = (error: unknown) => providerPause(error, response);
     const ask = async () => {
       const warmed = prefix ? await gate(prefix, signal) : () => {};
+      response = undefined;
       try {
         const stream = streamSimple(model, { systemPrompt: system, messages }, {
           // A shared session id is the OpenAI prompt-cache key; SSE because over a websocket Codex would chain unrelated parallel calls on one cached connection.
           sessionId: 'optchat-compactor', transport: 'sse',
           reasoning: thinking, signal, cacheRetention: 'short',
           onPayload: payload => model.api === 'anthropic-messages' ? cachePayload(payload, { end: false }) : payload,
-          onResponse: response => onHeaders?.(response.headers),
+          // pi-ai's own retries would ask again past a limit; retryTransient covers the transient errors.
+          maxRetries: 0,
+          ...FETCHING.has(model.api) && { fetch: async (input: string | URL | Request, init?: RequestInit) => {
+            const res = await globalThis.fetch(input, init);
+            if (!res.ok) response = { status: res.status, headers: Object.fromEntries(res.headers) };
+            return res;
+          } },
+          onResponse: res => { response = res; onHeaders?.(res.headers); },
         });
         // The cache entry is usable once the model starts answering.
         for await (const event of stream) if (event.type !== 'start') { warmed(event.type !== 'error'); break; }
         return await stream.result();
+      } catch (error) {
+        throw signal.aborted ? error : pause(error) ?? error;
       } finally { warmed(false); }
     };
-    const answer = () => retryTransient(ask, onUsage, retryable, retryDelays, signal);
+    const retryable = (reply: AssistantMessage) => hostRetryable(reply) || (reply.stopReason === 'error' && (
+      Math.floor((response?.status ?? 0) / 100) === 5 || /^(?:HTTP\s+)?5\d\d\b/i.test(reply.errorMessage ?? '')));
+    const answer = () => retryTransient(ask, reply => {
+      onUsage(reply);
+      if (reply.stopReason === 'error' && !signal.aborted) { const paused = pause(reply); if (paused) throw paused; }
+    }, retryable, retryDelays, signal);
     for (let attempt = 0; attempt < 5; attempt++) {
       const reply = await answer();
-      // Any error the retry rule doesn't cover, with images sent: the images (too big, too many), which every retry would send again,
-      // or not (a bad key, no quota, a dropped connection). Asked once more by name only, the second kind fails again below and the
+      // A non-transient error might be the images (too big, too many), which every retry would send again.
+      // Asked once more by name only, an unrelated error fails again below and the
       // summary is tried again later, images and all. It is not one of the 5 tries, so a fifth reply can't end the loop without it.
       if (images.length && reply.stopReason === 'error' && !retryable(reply)) { images = []; messages = [task()]; attempt--; continue; }
       // A stop reason means the model answered: a refusal or a content filter, which asking again repeats.

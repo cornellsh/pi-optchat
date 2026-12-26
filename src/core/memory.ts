@@ -1,5 +1,6 @@
 import type { ImageContent } from '@earendil-works/pi-ai';
 import { namedImages } from './images.ts';
+import { ProviderPause } from './provider-pause.ts';
 import type { Saved, Store } from './store.ts';
 
 export const NODE = 512;
@@ -31,10 +32,14 @@ export type Node = Omit<Summary, 'text'>;
  * those names, in order (none for a merge): a message with any is compressed even when short, since its line is all that merges
  * will ever know of them. */
 export interface Compression { context: string; source: string; part: Part; historical?: boolean; call?: { i: number; text: string }; images: { name: string; image: ImageContent }[] }
-export type Compressor = (input: Compression, signal: AbortSignal) => Promise<string>;
+export type Compressor = ((input: Compression, signal: AbortSignal) => Promise<string>) & { pauseStore?: PauseStore };
 /** A compressor throws this when the model itself gives no line for an input (a refusal, 5 cut-off or empty replies):
  * asked again it fails alike, so the node keeps the start of its source instead of being retried forever (#193). */
 export class Refused extends Error {}
+/** A summary pause saved by the host, for the compactor model named by `key`. */
+export interface PauseState { key: string; until: number | null; delay: number; message: string }
+export interface PauseStore { key(): string; load(): PauseState | undefined; save(state: PauseState | undefined): void }
+
 const key = ({ l, i }: Part) => l * 2 ** 40 + i;
 const UNBUILT = '(not summarized yet: zoom it)';
 const CLIPPED = '(not summarized: zoom it)';
@@ -138,14 +143,18 @@ export class Memory {
    * by message index and by node. */
   private readonly unsaved = { texts: new Map<number, string>(), summaries: new Map<number, string>() };
   private readonly listeners = new Set<() => void>();
-  private readonly controller = new AbortController();
+  private controller = new AbortController();
   private readonly busy = new Map<number, Promise<void>>();
   private readonly retryAt = new Map<number, number>();
   private readonly reported = new Set<number>();
+  /** Failures already shown since a summary last succeeded, so parallel jobs hitting one outage warn once. */
+  private readonly failing = new Set<string>();
   /** Messages without their node, and merges whose halves are built, oldest first, so the scheduler never scans the tree for work (recipe §4). */
   private readonly unbuilt = new Set<number>();
   private readonly merges = new Map<number, Part>();
   private retryTimer?: ReturnType<typeof setTimeout>;
+  private pauseState?: PauseState;
+  private modelKey: string;
   /** The most summaries owed at once since none were last owed. */
   private peak = 0;
   private scheduled = false;
@@ -184,7 +193,42 @@ export class Memory {
     // Refolding the log gives different views than the live ones, and every cache entry would miss, so the views are saved.
     const loaded = this.load(saved.view);
     for (let i = loaded; i < this.root.length; i++) { this.push(i); this.fit(i + 1); }
+    this.modelKey = compress.pauseStore?.key() ?? '';
+    const pause = compress.pauseStore?.load();
+    // A refused login is probed once after a restart, since it may have been fixed meanwhile.
+    if (pause && pause.key === this.modelKey) { this.pauseState = { ...pause, until: pause.until ?? 0 }; this.lastError = pause.message; }
+    else if (pause) compress.pauseStore?.save(undefined);
     this.fit(); this.save(); this.schedule();
+  }
+  /** Settings can change while a retry timer (or a permanent auth stop) is dormant. */
+  refreshCompactor() {
+    const key = this.compress.pauseStore?.key() ?? '';
+    if (key === this.modelKey) return;
+    this.modelKey = key;
+    this.controller.abort(); this.controller = new AbortController();
+    if (this.pauseState) this.setPause(undefined);
+    this.retryAt.clear(); this.reported.clear(); this.failing.clear(); this.lastError = undefined;
+    this.schedule();
+  }
+  private setPause(state: PauseState | undefined) {
+    this.pauseState = state;
+    this.lastError = state?.message;
+    clearTimeout(this.retryTimer); this.retryTimer = undefined;
+    this.compress.pauseStore?.save(state);
+  }
+  private pause(error: Error, previous?: PauseState) {
+    const blocked = error instanceof ProviderPause && error.kind === 'blocked';
+    const reset = error instanceof ProviderPause ? error.until : undefined;
+    const delay = reset || blocked ? 0 : Math.min(900_000, (previous?.delay || 15_000) * 2);
+    const until = blocked ? null : reset ?? Date.now() + delay;
+    this.setPause({ key: this.modelKey, until, delay, message: error.message });
+    // Stop parallel jobs waiting for a cache primer, sleeping between retries, or still reading images.
+    this.controller.abort(); this.controller = new AbortController();
+    if (!previous || blocked) {
+      const account = /\[Claude route: account ([\w@.+() -]{1,100}) responded ·/.exec(error.message)?.[1];
+      const reason = until === null ? 'check provider access or billing' : `retry at ${new Date(until).toLocaleString()}`;
+      this.warn(`Summaries paused${account ? ` (${account})` : ''}: ${reason}.`);
+    }
   }
   append(kind: Kind, text: string, date = new Date().toISOString(), receipt?: string, origin?: Origin) {
     if (this.stopped) throw new Error('Memory is closed.');
@@ -276,8 +320,8 @@ export class Memory {
   get size() { return this.chat.size; }
   /** Summaries built out of the backlog since it was last empty, and when the next failed one is retried. */
   progress(now = Date.now()) {
-    const due = Math.min(...[...this.retryAt.values()].filter(t => t > now));
-    return { done: this.peak - this.owed(), total: this.peak, retryIn: Number.isFinite(due) ? due - now : undefined };
+    const due = this.pauseState ? this.pauseState.until ?? Infinity : Math.min(...[...this.retryAt.values()].filter(t => t > now));
+    return { done: this.peak - this.owed(), total: this.peak, retryIn: Number.isFinite(due) && due > now ? due - now : undefined };
   }
   private owed() { return this.expectedNodes() - this.tree.size; }
   onChange(listener: () => void) { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
@@ -303,13 +347,30 @@ export class Memory {
     if (this.stopped) return;
     // One clock reading: skipping a part and arming its retry timer must agree on what is due.
     const now = Date.now();
+    this.refreshCompactor();
+    const pause = this.pauseState;
+    if (pause && (pause.until === null || pause.until > now)) {
+      if (pause.until !== null && !this.retryTimer) this.retryTimer = setTimeout(() => { this.retryTimer = undefined; this.schedule(); }, Math.min(2 ** 31 - 1, pause.until - now));
+      if (this.stalled) this.emit();
+      return;
+    }
     const run = (part: Part) => {
       const id = key(part);
       if (this.busy.has(id) || (this.retryAt.get(id) ?? 0) > now) return;
-      const promise = this.build(part).catch(error => {
-        if (this.stopped) return;
+      const { signal } = this.controller;
+      const promise = this.build(part, signal).then(contacted => {
+        if (contacted) this.failing.clear();
+        if (contacted && pause && !signal.aborted) this.setPause(undefined);
+      }).catch(error => {
+        if (signal.aborted) return;
+        if (error instanceof ProviderPause || pause) {
+          this.pause(error instanceof Error ? error : new Error(String(error)), pause);
+          return;
+        }
         this.lastError = error instanceof Error ? error.message : String(error);
-        if (!this.reported.has(id)) { this.reported.add(id); this.warn(`Compactor ${start(part)}+${2 ** part.l}: ${this.lastError}`); }
+        const brief = this.lastError.replace(/\s+/g, ' ').slice(0, 200);
+        if (!this.reported.has(id) && !this.failing.has(brief)) { this.failing.add(brief); this.warn(`Summaries retrying: ${brief}`); }
+        this.reported.add(id);
         this.retryAt.set(id, Date.now() + this.retryMs);
         if (!this.retryTimer) this.retryTimer = setTimeout(() => { this.retryTimer = undefined; this.schedule(); }, this.retryMs);
       // Schedule before telling waiters, so a turn never mistakes the gap before the next pump for a stall.
@@ -323,7 +384,7 @@ export class Memory {
     for (const i of this.unbuilt) { if (ready.length === this.jobs) break; ready.push({ l: 0, i }); }
     const at = (part: Part) => part.l ? end(part) : part.i;
     for (const part of [...ready, ...this.merges.values()].sort((a, b) => at(a) - at(b) || b.l - a.l)) {
-      if (this.busy.size >= this.jobs) return;
+      if (this.busy.size >= (pause ? 1 : this.jobs)) return;
       run(part);
     }
     // A later failure can have a later deadline than the timer installed by the first.
@@ -332,8 +393,8 @@ export class Memory {
     if (this.stalled) this.emit();
   }
   /** Nothing is being built, nothing more can start, and something failed: only a retry can make progress. */
-  private get stalled() { return this.busy.size === 0 && !this.scheduled && this.retryAt.size > 0; }
-  private async build(part: Part) {
+  private get stalled() { return !!this.pauseState || (this.busy.size === 0 && !this.scheduled && this.retryAt.size > 0); }
+  private async build(part: Part, signal: AbortSignal) {
     const source = part.l === 0 ? `${head(this.root[part.i])}: ${this.text(part.i)}`
       : [0, 1].map(offset => this.line({ l: part.l - 1, i: 2 * part.i + offset })).join('\n');
     const mergeSource = part.l > 0 ? [0, 1].map(offset => flat(this.line({ l: part.l - 1, i: 2 * part.i + offset }))).join('\n') : source;
@@ -345,25 +406,28 @@ export class Memory {
     const images = part.l === 0 && !this.copiesMemory(part.i) ? await namedImages(this.store, input) : [];
     const short = bytes(source) <= NODE;
     let text = source;
+    signal.throwIfAborted();
     if (!short || images.length) try {
       text = (await this.compress({ context: this.compactionView(part), source: input, part, images,
         historical: this.root.slice(start(part), end(part)).some(entry => !!entry.origin),
-        ...(call !== undefined ? { call: { i: call, text: cap(`tool: ${this.text(call)}`, 4000) } } : {}) }, this.controller.signal)).trim();
+        ...(call !== undefined ? { call: { i: call, text: cap(`tool: ${this.text(call)}`, 4000) } } : {}) }, signal)).trim();
       if (!text) throw new Refused('Compactor returned an empty summary.');
     } catch (error) {
       if (!(error instanceof Refused) || this.stopped) throw error;
       text = short ? source : cut(`${CLIPPED} ${flat(mergeSource)}`);
       this.warn(`Compactor ${start(part)}+${2 ** part.l}: ${error.message} (kept its start instead)`);
     }
-    if (this.stopped) return;
+    signal.throwIfAborted();
     const node = { ...part, text, size: lineBytes(text) };
     // A failed node write fails the build, which is retried.
     const written = this.enqueue(this.keeping(this.unsaved.summaries, key(part), text, () => this.store.appendNode(node)), error => { throw error; });
     if (written) await written;
     this.tree.set(key(part), { ...part, size: node.size }); this.retryAt.delete(key(part)); this.merges.delete(key(part)); this.queueParent(part);
     if (!part.l) { this.unbuilt.delete(part.i); this.chat.built(part.i); this.compaction.built(part.i); }
-    if (!this.retryAt.size) this.lastError = undefined;
+    if (!this.retryAt.size && !this.pauseState) this.lastError = undefined;
     if (this.fit()) this.save();
+    // A local short line (including images the model can't see) says nothing about provider recovery.
+    return !short || text !== source;
   }
   /** The tool call a result answers: a run of calls is followed by their results in the same order. A result that doesn't
    * start with the call's tool name (an `Agent error`, an odd import) has none. */
@@ -396,6 +460,7 @@ export class Memory {
     const done = () => until === 'tree' ? this.ready && this.busy.size === 0 && this.tree.size === this.expectedNodes()
       : until === 'ahead' ? this.unbuilt.size + this.merges.size < this.jobs
       : this.ready || this.stalled;
+    this.refreshCompactor();
     if (done()) return;
     if (this.stopped || signal?.aborted) throw new Error('Memory wait cancelled.');
     await new Promise<void>((resolve, reject) => {

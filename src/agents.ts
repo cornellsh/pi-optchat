@@ -528,14 +528,16 @@ export class Children {
     }
     await session.waitForIdle();
   }
-  private async execute(live: LiveRun, prompt: string) {
+  private async execute(live: LiveRun, prompt?: string) {
     const { session, info } = live;
     try {
-      if (info.connected) await this.report(`[${info.id}] User started a connected conversation in ${info.cwd}. That agent is handling this request with the user directly; don't do it yourself. Initial message: ${info.task}\n\nUse tell with this agent ID only if you know something it needs. It stays open between replies and sends a final handoff on completion or disconnect.`, { quiet: true });
+      if (info.connected && prompt === undefined) await this.report(`[${info.id}] User reopened this connected conversation.`, { quiet: true });
+      else if (info.connected) await this.report(`[${info.id}] User started a connected conversation in ${info.cwd}. That agent is handling this request with the user directly; don't do it yourself. Initial message: ${info.task}\n\nUse tell with this agent ID only if you know something it needs. It stays open between replies and sends a final handoff on completion or disconnect.`, { quiet: true });
       // A stop that lands before the first prompt has no turn to abort, so it is honoured here.
       const state: RunState = info.state; // a local, so the loop below still sees later state changes
       if (this.closing || info.handoff || state === 'stopping') throw new Error('Stopped before its first request.');
-      await this.prompt(live, prompt, live.prompting);
+      if (prompt !== undefined) await this.prompt(live, prompt, live.prompting);
+      else live.prompting = undefined;
       while (info.state !== 'stopping') {
         if (live.interruption) {
           // Wait for the abort started by interrupt() and any in-flight steer() to settle before clearing queues or
@@ -766,6 +768,40 @@ export class Children {
     return work;
   }
   /** Reopens a finished child from its saved transcript, same ID, parent and model, and gives it a new message. */
+  /** Reopens an ended connected conversation for a new window: same ID and transcript, owned by that window until it ends again. */
+  async reopen(id: string, signal: AbortSignal) {
+    const run = this.history.records.get(id);
+    if (!run?.connected) throw new Error(`${id} is not a connected conversation`);
+    if (this.running.has(id) || this.resuming.has(id)) throw new Error(`${id} is already open in another window`);
+    if (!run.handoff?.delivered) throw new Error(`${id} is still handing off to the main agent; try again in a moment`);
+    if (this.closing) throw new Error('Profile is closing.');
+    if (this.full(1)) throw new Error(`Profile limit: at most ${this.settings.maxAgents} active agents. ${id} can be reopened when one finishes.`);
+    let manager: SessionManager | undefined;
+    try { if (run.sessionFile && existsSync(run.sessionFile)) manager = SessionManager.open(run.sessionFile); } catch { manager = undefined; }
+    if (!manager?.getEntries().some(e => e.type === 'message')) throw new Error(`The saved transcript of ${id} is missing or unreadable, so it cannot be reopened.`);
+    if (!existsSync(run.cwd) || !statSync(run.cwd).isDirectory()) throw new Error(`${id}'s directory ${run.cwd} no longer exists, so it cannot be reopened.`);
+    const model = this.find(run.model);
+    if (!model) throw new Error(`${id}'s model ${run.model} is not available, so it cannot be reopened.`);
+    this.launching++; this.resuming.add(id);
+    let reserved = true;
+    try {
+      const session = await this.open({ id, directory: run.cwd, depth: run.depth, parentId: run.parentId, connected: true, model, sessionManager: manager });
+      if (this.closing || signal.aborted) { await this.shutdown(session); this.dispose(session); throw new Error('Window closed or profile is stopping.'); }
+      // The old handoff was delivered; a fresh one is written when this conversation ends.
+      const { ended: _ended, cutOff: _cutOff, handoff: _handoff, report: _report, ...rest } = run;
+      const info: RunInfo = { ...rest, state: 'paused', started: Date.now(), parentSession: this.options.parentSession ?? run.parentSession };
+      try { this.save(info); } catch (error) { this.history.records.set(id, run); await this.shutdown(session); this.dispose(session); throw error; }
+      const live: LiveRun = { session, info, updated: Date.now(), tools: new Map(), pendingReports: [], pendingGuidance: [], steering: Promise.resolve() };
+      this.running.set(id, live);
+      this.launching--; reserved = false;
+      session.subscribe(event => this.observe(live, event));
+      const work = this.execute(live).catch(error => this.warn(`Subagent completion failed: ${String(error)}`))
+        .finally(() => { this.completions.delete(work); this.changed(); });
+      this.completions.add(work);
+      live.completion = work;
+    } finally { if (reserved) this.launching--; this.resuming.delete(id); }
+    this.changed();
+  }
   private async resume(id: string, message: string, { caller, from = 'manager' }: { caller?: string; from?: Guidance['from'] } = {}) {
     if (this.deleting.has(id)) throw new Error(`${id} is being deleted by the user.`);
     const run = this.history.records.get(id), text = message.trim();

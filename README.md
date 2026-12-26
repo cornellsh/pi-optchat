@@ -68,6 +68,8 @@ Details, errors and join rules: [docs/connected-windows.md](docs/connected-windo
 | `/optchat instructions` | Edit this profile's `AGENTS.md`. |
 | `/optchat browse` | Open a readable snapshot of memory: the shape of what the model sees, summaries you can open down to the original messages, and search that shows where each message is folded. Run again to refresh. |
 | `/optchat import` | Import history, or resume/discard a paused import. |
+| `/optchat rewind [id]` | Drop message `id` and everything after it from the chat, then start a new session. Without an id, pick one of your recent messages. It reaches any message, also one from an earlier Pi session. The memory as it was stays on disk under the profile, and pointing `active-memory.json` back at it undoes the rewind. |
+| Esc Esc, `/tree` | Memory follows Pi's tree navigation in the same session: the messages on the branch you leave drop out of the chat, and going back to that branch in `/tree` logs them again. A branch summary you ask Pi for is logged as a message. The navigation is refused while agents or an import are active, and it asks first when the cut would also take messages that are not on the branch you leave. `/fork` and `/clone` do not change memory. |
 | `/complete` | In a connected window: end the conversation and hand off to the main agent. With `--optchat-agent`: detach only, leaving the background agent running. |
 | `/tell-main <message>` | In a connected window: message the main agent. |
 
